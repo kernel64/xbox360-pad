@@ -85,6 +85,15 @@ static uint8_t xsm3_buf_82[0x22];
 static uint8_t xsm3_buf_87[0x16];
 static uint8_t xsm3_status_buf[2];
 
+// Auth recovery: if the console asked for identification but did not finish the
+// handshake, re-plug in software (a re-plug on a running console authenticates).
+#define AUTH_TIMEOUT_US (5 * 1000 * 1000)
+#define AUTH_MAX_REPLUGS 2
+#define REPLUG_OFF_US (300 * 1000)
+static volatile uint64_t ident_time_us;   // 0 = no handshake pending
+static uint32_t replugs;                  // since the last successful handshake
+static uint64_t reconnect_at_us;          // 0 = not disconnected by us
+
 #define XSM3_INIT_RESPONSE_LEN 0x2E
 #define XSM3_VERIFY_RESPONSE_LEN 0x16
 
@@ -119,15 +128,24 @@ static bool xsm3_control(uint8_t rhport, uint8_t stage, tusb_control_request_t c
             xsm3_set_identification_data(xsm3_identification);
             xsm3_state = XSM3_IDLE;
             status.authenticated = false;
+            ident_time_us = time_us_64();
             log_printf("xsm3: identification requested");
             return tud_control_xfer(rhport, req, xsm3_identification, sizeof xsm3_identification);
         }
         return true;
 
     case 0x82:  // OUT challenge init; the crypto runs in xinput_task, not in the USB callback
-        if (stage == CONTROL_STAGE_SETUP)
-            return req->wLength >= sizeof xsm3_buf_82 && tud_control_xfer(rhport, req, xsm3_buf_82, sizeof xsm3_buf_82);
-        if (stage == CONTROL_STAGE_DATA) xsm3_state = XSM3_INIT_RECEIVED;
+        if (stage == CONTROL_STAGE_SETUP) {
+            if (req->wLength < sizeof xsm3_buf_82) {
+                log_printf("xsm3: challenge init rejected, len %u", req->wLength);
+                return false;
+            }
+            return tud_control_xfer(rhport, req, xsm3_buf_82, sizeof xsm3_buf_82);
+        }
+        if (stage == CONTROL_STAGE_DATA) {
+            xsm3_state = XSM3_INIT_RECEIVED;
+            log_printf("xsm3: challenge init received");
+        }
         return true;
 
     case 0x83:  // GET response to the last challenge
@@ -135,11 +153,16 @@ static bool xsm3_control(uint8_t rhport, uint8_t stage, tusb_control_request_t c
             uint16_t len;
             if (xsm3_state == XSM3_INIT_READY) len = XSM3_INIT_RESPONSE_LEN;
             else if (xsm3_state == XSM3_VERIFY_READY) len = XSM3_VERIFY_RESPONSE_LEN;
-            else return false;
+            else {
+                log_printf("xsm3: response requested in state %d, rejected", xsm3_state);
+                return false;
+            }
             if (req->wLength < len) len = req->wLength;
             if (xsm3_state == XSM3_VERIFY_READY) {
                 status.authenticated = true;
                 status.auth_count++;
+                ident_time_us = 0;
+                replugs = 0;
                 log_printf("xsm3: authenticated");
             }
             xsm3_state = XSM3_IDLE;
@@ -162,9 +185,17 @@ static bool xsm3_control(uint8_t rhport, uint8_t stage, tusb_control_request_t c
         return true;
 
     case 0x87:  // OUT verify challenge
-        if (stage == CONTROL_STAGE_SETUP)
-            return req->wLength >= sizeof xsm3_buf_87 && tud_control_xfer(rhport, req, xsm3_buf_87, sizeof xsm3_buf_87);
-        if (stage == CONTROL_STAGE_DATA) xsm3_state = XSM3_VERIFY_RECEIVED;
+        if (stage == CONTROL_STAGE_SETUP) {
+            if (req->wLength < sizeof xsm3_buf_87) {
+                log_printf("xsm3: verify rejected, len %u", req->wLength);
+                return false;
+            }
+            return tud_control_xfer(rhport, req, xsm3_buf_87, sizeof xsm3_buf_87);
+        }
+        if (stage == CONTROL_STAGE_DATA) {
+            xsm3_state = XSM3_VERIFY_RECEIVED;
+            log_printf("xsm3: verify received");
+        }
         return true;
 
     default:
@@ -297,6 +328,7 @@ void tud_umount_cb(void) {
     status.mounted = false;
     status.authenticated = false;
     status.led = 0;
+    ident_time_us = 0;
     log_printf("usb: unmounted");
 }
 
@@ -321,7 +353,7 @@ bool xinput_wake(void) {
     const uint32_t mask = USB_SIE_CTRL_DIRECT_EN_BITS | USB_SIE_CTRL_DIRECT_DP_BITS | USB_SIE_CTRL_DIRECT_DM_BITS;
     hw_write_masked(&usb_hw->sie_ctrl, USB_SIE_CTRL_DIRECT_EN_BITS | USB_SIE_CTRL_DIRECT_DM_BITS, mask);
     sleep_us(11087);
-    hw_clear_bits(&usb_hw->sie_ctrl, USB_SIE_CTRL_DIRECT_EN_BITS);
+    hw_clear_bits(&usb_hw->sie_ctrl, mask);
 
     status.wake_count++;
     log_printf("wake signal sent (mounted=%d suspended=%d)", tud_mounted(), tud_suspended());
@@ -356,6 +388,31 @@ static void send_report(void) {
     }
 }
 
+static void auth_recovery(void) {
+    uint64_t now = time_us_64();
+    if (reconnect_at_us) {
+        if (now >= reconnect_at_us) {
+            reconnect_at_us = 0;
+            tud_connect();
+            log_printf("usb: reconnected");
+        }
+        return;
+    }
+    uint64_t t = ident_time_us;
+    if (!t || status.authenticated || !tud_mounted() || tud_suspended() || now - t < AUTH_TIMEOUT_US) return;
+    ident_time_us = 0;
+    if (replugs >= AUTH_MAX_REPLUGS) {
+        log_printf("xsm3: handshake stalled, no re-plug left (state %d)", xsm3_state);
+        return;
+    }
+    replugs++;
+    log_printf("xsm3: handshake stalled (state %d), re-plug %lu/%d", xsm3_state, (unsigned long)replugs,
+               AUTH_MAX_REPLUGS);
+    xsm3_state = XSM3_IDLE;
+    tud_disconnect();
+    reconnect_at_us = now + REPLUG_OFF_US;
+}
+
 void xinput_task(void) {
     if (xsm3_state == XSM3_INIT_RECEIVED) {
         xsm3_do_challenge_init(xsm3_buf_82);
@@ -366,6 +423,7 @@ void xinput_task(void) {
     }
     status.mounted = tud_mounted();
     status.suspended = tud_suspended();
+    auth_recovery();
     send_report();
 }
 
