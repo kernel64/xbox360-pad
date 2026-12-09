@@ -22,6 +22,9 @@
 #include "pad.h"
 #include "xsm3.h"
 
+// Defined (non-static) in libxsm3 xsm3.c but missing from xsm3.h at 7f1b78c.
+void xsm3_generate_kv_keys(const uint8_t console_id[0x8]);
+
 #define RHPORT 0
 #define EP_SIZE 32
 
@@ -415,6 +418,12 @@ static void auth_recovery(void) {
 
 void xinput_task(void) {
     if (xsm3_state == XSM3_INIT_RECEIVED) {
+        // libxsm3 (7f1b78c) keeps xsm3_has_kv_keys set across xsm3_initialise_state(), which
+        // zeroes the keys: every handshake after the first would use all-zero keys and the
+        // console stops after the challenge. The first pass extracts the console id, then
+        // the keys are rebuilt from it and the challenge is answered again with them.
+        xsm3_do_challenge_init(xsm3_buf_82);
+        xsm3_generate_kv_keys(xsm3_console_id);
         xsm3_do_challenge_init(xsm3_buf_82);
         xsm3_state = XSM3_INIT_READY;
     } else if (xsm3_state == XSM3_VERIFY_RECEIVED) {
