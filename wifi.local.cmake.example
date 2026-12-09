@@ -1,0 +1,3 @@
+# Copy to wifi.local.cmake (gitignored) and fill in; ./build.sh picks up changes.
+set(WIFI_SSID "your-network")
+set(WIFI_PASSWORD "your-password")

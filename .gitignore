@@ -1,0 +1,4 @@
+build/
+wifi.local.cmake
+*.uf2
+__pycache__/

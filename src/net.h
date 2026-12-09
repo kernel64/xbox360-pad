@@ -1,0 +1,18 @@
+#ifndef PAD_NET_H
+#define PAD_NET_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#define PAD_TCP_PORT 3600   // text commands, one per line
+#define PAD_UDP_PORT 3601   // discovery: "xbox360-pad?" -> "xbox360-pad <ip> <version>"
+
+void net_init(void);
+void net_task(void);
+bool net_up(void);
+const char *net_ip(void);
+
+// Runs one command line; writes the reply (no trailing newline) into out.
+void command_run(char *line, char *out, size_t cap);
+
+#endif

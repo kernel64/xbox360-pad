@@ -1,0 +1,3 @@
+[submodule "external/libxsm3"]
+	path = external/libxsm3
+	url = https://github.com/InvoxiPlayGames/libxsm3
