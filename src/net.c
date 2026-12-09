@@ -12,6 +12,7 @@
 #include "lwip/udp.h"
 
 #include "log.h"
+#include "ota.h"
 
 #define CMD_LINE_MAX 1024   // a `seq` line can be long
 #define REPLY_MAX 4400
@@ -56,6 +57,7 @@ static void client_close(int id) {
     tcp_err(pcb, NULL);
     if (tcp_close(pcb) != ERR_OK) tcp_abort(pcb);
     clients[id].pcb = NULL;
+    ota_client_gone(id);
     client_disconnected(id);
 }
 
@@ -67,6 +69,12 @@ static void client_send(int id, const char *s, size_t n) {
     if (n > room) n = room;
     tcp_write(pcb, s, (u16_t)n, TCP_WRITE_FLAG_COPY);
     tcp_output(pcb);
+}
+
+void net_send_line(int id, const char *line) {
+    if (id < 0 || id >= MAX_CLIENTS) return;
+    client_send(id, line, strlen(line));
+    client_send(id, "\n", 1);
 }
 
 static void handle_line(int id) {
@@ -98,6 +106,12 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) 
     for (struct pbuf *q = p; q; q = q->next) {
         const char *d = q->payload;
         for (u16_t i = 0; i < q->len; i++) {
+            if (ota_client() == id) {  // firmware image bytes, not commands
+                size_t used = ota_feed((const uint8_t *)d + i, q->len - i);
+                if (!used) break;
+                i = (u16_t)(i + used - 1);
+                continue;
+            }
             if (d[i] == '\n') {
                 handle_line(id);
                 if (!c->pcb) break;  // closed while handling (cannot happen today, but cheap)
@@ -119,6 +133,7 @@ static void on_err(void *arg, err_t err) {
     int id = (int)(intptr_t)arg;
     log_printf("tcp: client %d error %d", id, err);
     clients[id].pcb = NULL;  // the pcb is already freed by lwIP
+    ota_client_gone(id);
     client_disconnected(id);
 }
 

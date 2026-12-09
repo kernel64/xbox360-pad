@@ -5,6 +5,7 @@
   padctl.py [--host IP] state         any firmware command: state, wake, guide, press a 100...
   padctl.py [--host IP] press a+b 200
   padctl.py [--host IP] shell         interactive session
+  padctl.py [--host IP] ota [build/xbox360_pad.bin]   flash a new firmware over Wi-Fi
 
 The host defaults to $XBOX360_PAD_HOST, then to discovery.
 """
@@ -15,6 +16,7 @@ import select
 import socket
 import sys
 import time
+import zlib
 
 TCP_PORT = 3600
 UDP_PORT = 3601
@@ -75,6 +77,48 @@ class Pad:
         self.sock.close()
 
 
+def ota(host, path):
+    """Send a firmware image; the pad checks it, installs it and reboots. Then wait for it."""
+    data = open(path, "rb").read()
+    crc = zlib.crc32(data) & 0xFFFFFFFF
+    before = Pad(host)
+    old = dict(kv.split("=", 1) for kv in before.cmd("state").split()[1:] if "=" in kv)
+    before.close()
+    pad = Pad(host, timeout=60)
+    try:
+        reply = pad.cmd(f"ota {len(data)} {crc:08x}")
+        if not reply.startswith("ok"):
+            print(reply, file=sys.stderr)
+            return 2
+        t0 = time.monotonic()
+        pad.sock.sendall(data)
+        while b"\n" not in pad.buf:  # verification result
+            chunk = pad.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("pad closed the connection before answering")
+            pad.buf += chunk
+        result = pad.buf.split(b"\n", 1)[0].decode(errors="replace")
+        print(f"{result} ({len(data)} bytes in {time.monotonic() - t0:.1f} s)")
+        if not result.startswith("ok"):
+            return 2
+    finally:
+        pad.close()
+    print(f"was {old.get('version')} up {old.get('uptime')} s; waiting for the pad to come back...")
+    deadline = time.monotonic() + 60
+    time.sleep(3)
+    while time.monotonic() < deadline:
+        try:
+            p = Pad(host, timeout=2)
+            st = p.cmd("state")
+            p.close()
+            print("back:", st)
+            return 0
+        except (OSError, ConnectionError):
+            time.sleep(1)
+    print("the pad did not come back within 60 s: check its LED; BOOTSEL + the .uf2 always recovers it", file=sys.stderr)
+    return 3
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default=os.environ.get("XBOX360_PAD_HOST"))
@@ -96,6 +140,11 @@ def main():
             print("no pad found (set --host or XBOX360_PAD_HOST)", file=sys.stderr)
             return 1
         host = found[0][0]
+
+    if args.command[0] == "ota":
+        here = os.path.dirname(os.path.abspath(__file__))
+        path = args.command[1] if len(args.command) > 1 else os.path.join(here, "..", "build", "xbox360_pad.bin")
+        return ota(host, path)
 
     pad = Pad(host)
     try:

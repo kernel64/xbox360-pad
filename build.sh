@@ -16,3 +16,6 @@ if [ ! -f build/build.ninja ] || { [ -f wifi.local.cmake ] && [ wifi.local.cmake
 fi
 cmake --build build
 ls -l build/xbox360_pad.uf2
+# Wi-Fi updates stage the image in the upper half of the 2 MB flash.
+size=$(stat -c %s build/xbox360_pad.bin)
+if [ "$size" -ge 1048576 ]; then echo "error: firmware is $size bytes, over-the-air updates need < 1 MB" >&2; exit 1; fi

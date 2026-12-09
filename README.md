@@ -42,6 +42,7 @@ TCP port **3600**, one text command per line, one reply line (`ok ...` or `err .
 | `rumble [since_id]` | vibration sent by the console: `ok now=<ms> last=<id> cur=L,R lost=0\|1 n=<k> <id>:<t_ms>:<L>:<R> ...` (one event per change, 64 kept; L = large motor, R = small, 0-255) |
 | `log [clear]` | the firmware log (lines separated by `\|`) |
 | `reboot` | restart the Pico |
+| `ota <size> <crc32 hex>` | then `<size>` bytes of `.bin`: firmware update over Wi-Fi (use `padctl.py ota`) |
 
 Buttons: `a b x y lb rb ls rs start back guide up down left right`.
 Fields (`set`, `seq`): `btn[+btn]`, `none`, `lt=0-255`, `rt=0-255`, `ls=x,y`, `rs=x,y`; e.g. `seq a 100; none 50; a+b lt=255 ls=0,32767 300`.
@@ -67,7 +68,20 @@ cp wifi.local.cmake.example wifi.local.cmake   # fill in the SSID and password (
 ./build.sh                                     # -> build/xbox360_pad.uf2
 ```
 
-Flash: hold BOOTSEL while plugging the Pico W into the PC, copy `build/xbox360_pad.uf2` to the `RPI-RP2` drive. Then plug it into the console.
+First flash: hold BOOTSEL while plugging the Pico W into the PC, copy `build/xbox360_pad.uf2` to the `RPI-RP2` drive. Then plug it into the console.
+
+Later updates go over Wi-Fi (firmware 0.3.0 and up), the Pico staying in the console:
+
+```
+python tools/padctl.py ota            # sends build/xbox360_pad.bin, waits for the pad to come back
+```
+
+The image goes to the upper half of the flash first and is checked there (CRC-32, same boot2, a real
+vector table, the xbox360-pad marker); only then does a routine running from RAM copy it over the
+firmware and reset (about 2 s). A transfer that fails or a rejected image changes nothing. A power cut
+during those 2 s leaves a broken firmware: BOOTSEL + the `.uf2` always recovers it (the boot ROM can't
+be erased). The firmware must stay under 1 MB. Rebooting re-enumerates the pad on the console:
+reserve the console first if other sessions use it.
 
 Logs: UART0 (GP0 TX, GP1 RX, 115200) or the `log` command.
 

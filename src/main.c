@@ -13,6 +13,7 @@
 
 #include "log.h"
 #include "net.h"
+#include "ota.h"
 #include "pad.h"
 #include "xinput.h"
 
@@ -25,7 +26,8 @@
 static const char HELP[] =
     "ok commands: ping | state | wake | guide [ms] | press <btn[+btn]> [ms] | hold <btn[+btn]> | "
     "release [btn[+btn]|all] | stick <l|r> <x> <y> | trigger <l|r> <0-255> | neutral | "
-    "set <fields> | seq <fields> <ms>; <fields> <ms>; ... | seq stop | rumble [since_id] | log [clear] | reboot. "
+    "set <fields> | seq <fields> <ms>; <fields> <ms>; ... | seq stop | rumble [since_id] | log [clear] | reboot | "
+    "ota <size> <crc32 hex> (then the .bin bytes). "
     "fields: btn[+btn] none lt=0-255 rt=0-255 ls=x,y rs=x,y. "
     "buttons: a b x y lb rb ls rs start back guide up down left right";
 
@@ -224,6 +226,15 @@ void command_run(int client, char *line, char *out, size_t cap) {
             for (size_t i = 3; i < n; i++) if (out[i] == '\n') out[i] = '|';
             while (n > 3 && out[n - 1] == '|') out[--n] = '\0';
         }
+    } else if (!strcasecmp(cmd, "ota")) {
+        char *end;
+        unsigned long size = argc > 2 ? strtoul(argv[1], &end, 10) : 0;
+        unsigned long crc = argc > 2 ? strtoul(argv[2], &end, 16) : 0;
+        if (argc < 3 || !size) { snprintf(out, cap, "err usage: ota <size> <crc32 hex>, then the .bin bytes"); return; }
+        const char *err = ota_begin(client, (uint32_t)size, (uint32_t)crc, net_send_line);
+        if (err) { snprintf(out, cap, "err ota: %s", err); return; }
+        pad_neutral();  // nothing stays pressed while the firmware is replaced
+        snprintf(out, cap, "ok send %lu bytes", size);
     } else if (!strcasecmp(cmd, "reboot")) {
         reboot_pending = true;
         snprintf(out, cap, "ok rebooting");
@@ -270,6 +281,7 @@ int main(void) {
         pad_task();
         cyw43_arch_poll();
         net_task();
+        ota_task();
         led_task();
         if (reboot_pending && is_nil_time(reboot_at)) reboot_at = make_timeout_time_ms(200);  // let the reply go out
         if (!is_nil_time(reboot_at) && absolute_time_diff_us(get_absolute_time(), reboot_at) <= 0)

@@ -12,6 +12,9 @@ void net_task(void);
 bool net_up(void);
 const char *net_ip(void);
 
+// Sends one reply line to a TCP client (used for replies that come later, e.g. after an update).
+void net_send_line(int client, const char *line);
+
 // Runs one command line from TCP client `client` (0..3); writes the reply (no trailing newline) into out.
 void command_run(int client, char *line, char *out, size_t cap);
 

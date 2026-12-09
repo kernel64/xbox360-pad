@@ -22,7 +22,7 @@ project(xbox360_pad C CXX ASM)
 set(CMAKE_C_STANDARD 11)
 pico_sdk_init()
 
-set(PAD_VERSION "0.2.0")
+set(PAD_VERSION "0.3.0")
 
 add_executable(xbox360_pad
     src/main.c
@@ -30,6 +30,7 @@ add_executable(xbox360_pad
     src/pad.c
     src/net.c
     src/log.c
+    src/ota.c
     # libxsm3 (LGPL-2.1+, unmodified submodule): Xbox Security Method 3 answers
     external/libxsm3/xsm3.c
     external/libxsm3/usbdsec.c
@@ -57,6 +58,7 @@ target_link_libraries(xbox360_pad PRIVATE
     pico_cyw43_arch_lwip_poll
     tinyusb_device
     hardware_watchdog
+    hardware_flash
 )
 
 # USB belongs to the console: logs go to UART0 (GP0/GP1) and to the `log` command.
