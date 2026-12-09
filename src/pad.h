@@ -35,8 +35,24 @@ void pad_neutral(void);
 // Releases what a client left held (untimed buttons, sticks, triggers); timed presses finish.
 void pad_release_held(void);
 
-// True while a timed press is still pending.
+// True while a timed press or a sequence is still pending.
 bool pad_busy(void);
+
+// Parses an absolute pad state from tokens: button combos ("a", "a+lb"), "none",
+// "lt=0..255", "rt=0..255", "ls=x,y", "rs=x,y" (-32768..32767, y up is positive).
+// Anything not given is released / centred. Returns NULL or an error message.
+const char *pad_parse_state(char *const *tokens, int n, pad_state_t *out);
+
+// Replaces the whole state at once (one USB report); cancels timed presses and any sequence.
+void pad_set(const pad_state_t *s);
+
+// Plays steps[i] for ms[i] each, timed by the Pico, then goes neutral. Replaces any running
+// sequence and timed press. Other commands still apply on top until the next step.
+#define PAD_SEQ_MAX 64
+void pad_seq_start(const pad_state_t *steps, const uint16_t *ms, int n);
+void pad_seq_stop(void);
+// Index of the step being played and the step count; false when no sequence runs.
+bool pad_seq_running(int *step, int *count);
 
 void pad_task(void);
 

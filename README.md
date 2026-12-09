@@ -23,23 +23,29 @@ The board LED: fast blink = no Wi-Fi, slow blink = Wi-Fi up and console off, sol
 
 ## Protocol
 
-TCP port **3600**, one text command per line, one reply line (`ok ...` or `err ...`). One client at a time; a new connection replaces the old one. When the client disconnects, what it left **held** (hold, sticks, triggers) is released; timed presses finish.
+TCP port **3600**, one text command per line, one reply line (`ok ...` or `err ...`). Up to 4 clients at once (when full, the idlest is replaced); TCP keep-alive drops a vanished PC in about 16 s. When the client that last changed the inputs disconnects, what it left **held** (hold, sticks, triggers, `set`) is released; timed presses and sequences finish. A client that only reads (`state`, `rumble`) never releases anything.
 
 | Command | Effect |
 |---|---|
 | `ping` | `ok pong` |
-| `state` | `ok version=... console=off\|on\|suspended auth=yes\|no led=0x.. wifi=up ip=... rssi=... buttons=0x.... mounts= auths= wakes= uptime=` |
+| `state` | `ok version=... console=off\|on\|suspended auth=yes\|no player=0-4 led=0x.. wifi=up ip=... rssi=... buttons=0x.... lt= rt= ls=x,y rs=x,y rumble=L,R rumble_last=<id> seq=idle\|i/n mounts= auths= wakes= uptime=` |
 | `wake` | wake signal; `err console is already on` when it is on |
 | `guide [ms]` | console off: wake signal; console on: press Guide (150 ms by default) |
 | `press <btn[+btn]> [ms]` | press then release after ms (100 by default, 30000 max) |
 | `hold <btn[+btn]>` / `release [btn[+btn]\|all]` | hold until released (or until the client disconnects) |
 | `stick <l\|r> <x> <y>` | -32768..32767, y up is positive |
 | `trigger <l\|r> <0-255>` | |
-| `neutral` | everything released and centred |
+| `neutral` | everything released and centred (stops a sequence) |
+| `set <fields>` | the whole pad at once, in one USB report; what is not given is released / centred |
+| `seq <fields> <ms>; <fields> <ms>; ...` | plays each step for its duration, timed by the Pico (no Wi-Fi jitter), then neutral; 64 steps, 600 s max |
+| `seq stop` | stops the sequence, neutral |
+| `rumble [since_id]` | vibration sent by the console: `ok now=<ms> last=<id> cur=L,R lost=0\|1 n=<k> <id>:<t_ms>:<L>:<R> ...` (one event per change, 64 kept; L = large motor, R = small, 0-255) |
 | `log [clear]` | the firmware log (lines separated by `\|`) |
 | `reboot` | restart the Pico |
 
 Buttons: `a b x y lb rb ls rs start back guide up down left right`.
+Fields (`set`, `seq`): `btn[+btn]`, `none`, `lt=0-255`, `rt=0-255`, `ls=x,y`, `rs=x,y`; e.g. `seq a 100; none 50; a+b lt=255 ls=0,32767 300`.
+`player` comes from the console's LED pattern and can change while running (a console plugin may move the pad).
 
 UDP port **3601**: send `xbox360-pad?` (broadcast), the pad answers `xbox360-pad <ip> <version>`.
 

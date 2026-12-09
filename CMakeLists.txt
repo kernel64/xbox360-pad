@@ -22,7 +22,7 @@ project(xbox360_pad C CXX ASM)
 set(CMAKE_C_STANDARD 11)
 pico_sdk_init()
 
-set(PAD_VERSION "0.1.0")
+set(PAD_VERSION "0.2.0")
 
 add_executable(xbox360_pad
     src/main.c

@@ -104,6 +104,39 @@ static uint64_t reconnect_at_us;          // 0 = not disconnected by us
 #define XSM3_INIT_RESPONSE_LEN 0x2E
 #define XSM3_VERIFY_RESPONSE_LEN 0x16
 
+// Rumble history: every change of the motor levels the console sends.
+#define RUMBLE_RING 64
+static rumble_event_t rumble_ring[RUMBLE_RING];
+
+static void rumble_changed(uint8_t left, uint8_t right) {
+    status.rumble_l = left;
+    status.rumble_r = right;
+    rumble_event_t *e = &rumble_ring[status.rumble_count % RUMBLE_RING];
+    e->id = ++status.rumble_count;
+    e->t_ms = to_ms_since_boot(get_absolute_time());
+    e->left = left;
+    e->right = right;
+}
+
+int xinput_rumble_events(uint32_t since, rumble_event_t *out, int max, bool *lost) {
+    uint32_t last = status.rumble_count;
+    uint32_t oldest = last > RUMBLE_RING ? last - RUMBLE_RING + 1 : 1;
+    uint32_t first = since + 1;
+    *lost = first < oldest && since < last;
+    if (first < oldest) first = oldest;
+    int n = 0;
+    for (uint32_t id = first; id <= last && n < max; id++) out[n++] = rumble_ring[(id - 1) % RUMBLE_RING];
+    return n;
+}
+
+int xinput_player(void) {
+    // 0x02-0x05: "flash, then on" player 1-4; 0x06-0x09: "on" player 1-4.
+    uint8_t p = status.led;
+    if (p >= 0x02 && p <= 0x05) return p - 0x01;
+    if (p >= 0x06 && p <= 0x09) return p - 0x05;
+    return 0;
+}
+
 static uint8_t xsm3_checksum(const uint8_t *packet) {
     uint8_t sum = 0;
     for (uint8_t i = 5; i < packet[4] + 5; i++) sum ^= packet[i];
@@ -264,9 +297,8 @@ static void handle_out_report(const uint8_t *r, uint32_t n) {
     if (n >= 3 && r[0] == 0x01) {          // LED
         if (status.led != r[2]) log_printf("console led pattern 0x%02x", r[2]);
         status.led = r[2];
-    } else if (n >= 5 && r[0] == 0x00) {   // rumble
-        status.rumble_l = r[3];
-        status.rumble_r = r[4];
+    } else if (n >= 5 && r[0] == 0x00) {   // rumble: 00 08 00 <left> <right> 00 00 00
+        if (r[3] != status.rumble_l || r[4] != status.rumble_r) rumble_changed(r[3], r[4]);
     }
 }
 
@@ -338,6 +370,7 @@ void tud_umount_cb(void) {
     status.authenticated = false;
     status.led = 0;
     ident_time_us = 0;
+    if (status.rumble_l || status.rumble_r) rumble_changed(0, 0);  // motors stop with the console
     log_printf("usb: unmounted");
 }
 

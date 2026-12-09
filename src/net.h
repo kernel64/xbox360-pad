@@ -12,7 +12,7 @@ void net_task(void);
 bool net_up(void);
 const char *net_ip(void);
 
-// Runs one command line; writes the reply (no trailing newline) into out.
-void command_run(char *line, char *out, size_t cap);
+// Runs one command line from TCP client `client` (0..3); writes the reply (no trailing newline) into out.
+void command_run(int client, char *line, char *out, size_t cap);
 
 #endif

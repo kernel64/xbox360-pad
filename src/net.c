@@ -13,8 +13,9 @@
 
 #include "log.h"
 
-#define CMD_LINE_MAX 160
+#define CMD_LINE_MAX 1024   // a `seq` line can be long
 #define REPLY_MAX 4400
+#define MAX_CLIENTS 4       // several PC tools / agent sessions at once
 #define RETRY_MS 10000
 
 static bool up;
@@ -23,10 +24,16 @@ static absolute_time_t next_try;
 static bool connecting;
 
 static struct tcp_pcb *listener;
-static struct tcp_pcb *client;
-static char line[CMD_LINE_MAX];
-static size_t line_len;
-static bool line_overflow;
+
+typedef struct {
+    struct tcp_pcb *pcb;     // NULL = free slot
+    uint32_t last_ms;        // last activity, to replace the idlest when full
+    size_t line_len;
+    bool line_overflow;
+    char line[CMD_LINE_MAX];
+} client_t;
+
+static client_t clients[MAX_CLIENTS];
 static char reply[REPLY_MAX];
 
 static struct udp_pcb *discovery;
@@ -34,63 +41,72 @@ static struct udp_pcb *discovery;
 bool net_up(void) { return up; }
 const char *net_ip(void) { return ip_str; }
 
-void client_disconnected(void);  // main.c: releases what the client left held
+void client_disconnected(int id);  // main.c: releases what that client left held
+
+static uint32_t now_ms(void) { return to_ms_since_boot(get_absolute_time()); }
 
 // ---------------------------------------------------------------------------
 // TCP
 
-static void client_close(void) {
-    if (!client) return;
-    tcp_arg(client, NULL);
-    tcp_recv(client, NULL);
-    tcp_err(client, NULL);
-    if (tcp_close(client) != ERR_OK) tcp_abort(client);
-    client = NULL;
-    client_disconnected();
+static void client_close(int id) {
+    struct tcp_pcb *pcb = clients[id].pcb;
+    if (!pcb) return;
+    tcp_arg(pcb, NULL);
+    tcp_recv(pcb, NULL);
+    tcp_err(pcb, NULL);
+    if (tcp_close(pcb) != ERR_OK) tcp_abort(pcb);
+    clients[id].pcb = NULL;
+    client_disconnected(id);
 }
 
-static void client_send(const char *s, size_t n) {
-    if (!client) return;
-    // Send what fits; replies are small except `log`, which fits TCP_SND_BUF.
-    size_t room = tcp_sndbuf(client);
+static void client_send(int id, const char *s, size_t n) {
+    struct tcp_pcb *pcb = clients[id].pcb;
+    if (!pcb) return;
+    // Send what fits; replies are small except `log` / `rumble`, which fit TCP_SND_BUF.
+    size_t room = tcp_sndbuf(pcb);
     if (n > room) n = room;
-    tcp_write(client, s, (u16_t)n, TCP_WRITE_FLAG_COPY);
-    tcp_output(client);
+    tcp_write(pcb, s, (u16_t)n, TCP_WRITE_FLAG_COPY);
+    tcp_output(pcb);
 }
 
-static void handle_line(void) {
-    line[line_len] = '\0';
-    if (line_overflow) {
+static void handle_line(int id) {
+    client_t *c = &clients[id];
+    c->line[c->line_len] = '\0';
+    if (c->line_overflow) {
         snprintf(reply, sizeof reply, "err line too long");
     } else {
         // Trim CR and spaces.
-        while (line_len && (line[line_len - 1] == '\r' || line[line_len - 1] == ' ')) line[--line_len] = '\0';
-        if (!line_len) return;
-        command_run(line, reply, sizeof reply - 1);
+        while (c->line_len && (c->line[c->line_len - 1] == '\r' || c->line[c->line_len - 1] == ' '))
+            c->line[--c->line_len] = '\0';
+        if (!c->line_len) return;
+        command_run(id, c->line, reply, sizeof reply - 1);
     }
     size_t n = strlen(reply);
     reply[n++] = '\n';
-    client_send(reply, n);
+    client_send(id, reply, n);
 }
 
 static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) {
-    (void)arg;
     (void)err;
+    int id = (int)(intptr_t)arg;
     if (!p) {  // remote closed
-        if (pcb == client) client_close();
+        if (clients[id].pcb == pcb) client_close(id);
         return ERR_OK;
     }
+    client_t *c = &clients[id];
+    c->last_ms = now_ms();
     for (struct pbuf *q = p; q; q = q->next) {
         const char *d = q->payload;
         for (u16_t i = 0; i < q->len; i++) {
             if (d[i] == '\n') {
-                handle_line();
-                line_len = 0;
-                line_overflow = false;
-            } else if (line_len < CMD_LINE_MAX - 1) {
-                line[line_len++] = d[i];
+                handle_line(id);
+                if (!c->pcb) break;  // closed while handling (cannot happen today, but cheap)
+                c->line_len = 0;
+                c->line_overflow = false;
+            } else if (c->line_len < CMD_LINE_MAX - 1) {
+                c->line[c->line_len++] = d[i];
             } else {
-                line_overflow = true;
+                c->line_overflow = true;
             }
         }
     }
@@ -100,26 +116,40 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) 
 }
 
 static void on_err(void *arg, err_t err) {
-    (void)arg;
-    log_printf("tcp: client error %d", err);
-    client = NULL;  // the pcb is already freed by lwIP
-    client_disconnected();
+    int id = (int)(intptr_t)arg;
+    log_printf("tcp: client %d error %d", id, err);
+    clients[id].pcb = NULL;  // the pcb is already freed by lwIP
+    client_disconnected(id);
 }
 
 static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
     (void)arg;
     if (err != ERR_OK || !pcb) return ERR_VAL;
-    if (client) {  // newest client wins: an old one may be a dead connection
-        log_printf("tcp: replacing previous client");
-        client_close();
+    int id = -1;
+    for (int i = 0; i < MAX_CLIENTS && id < 0; i++)
+        if (!clients[i].pcb) id = i;
+    if (id < 0) {  // full: replace the idlest, probably a dead connection
+        id = 0;
+        for (int i = 1; i < MAX_CLIENTS; i++)
+            if ((int32_t)(clients[i].last_ms - clients[id].last_ms) < 0) id = i;
+        log_printf("tcp: all slots busy, replacing client %d", id);
+        client_close(id);
     }
-    client = pcb;
-    line_len = 0;
-    line_overflow = false;
+    client_t *c = &clients[id];
+    c->pcb = pcb;
+    c->last_ms = now_ms();
+    c->line_len = 0;
+    c->line_overflow = false;
     tcp_nagle_disable(pcb);
+    // Keep-alive: a PC that vanished (sleep, cable) frees its slot and its held inputs in ~16 s.
+    ip_set_option(pcb, SOF_KEEPALIVE);
+    pcb->keep_idle = 10000;
+    pcb->keep_intvl = 2000;
+    pcb->keep_cnt = 3;
+    tcp_arg(pcb, (void *)(intptr_t)id);
     tcp_recv(pcb, on_recv);
     tcp_err(pcb, on_err);
-    log_printf("tcp: client %s", ipaddr_ntoa(&pcb->remote_ip));
+    log_printf("tcp: client %d from %s", id, ipaddr_ntoa(&pcb->remote_ip));
     return ERR_OK;
 }
 
@@ -129,7 +159,7 @@ static void tcp_start(void) {
         log_printf("tcp: bind failed");
         return;
     }
-    listener = tcp_listen_with_backlog(pcb, 1);
+    listener = tcp_listen_with_backlog(pcb, MAX_CLIENTS);
     tcp_accept(listener, on_accept);
 }
 

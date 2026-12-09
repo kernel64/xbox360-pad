@@ -20,14 +20,24 @@
 #define PRESS_DEFAULT_MS 100
 #define PRESS_MAX_MS 30000
 
+#define SEQ_TOTAL_MAX_MS 600000
+
 static const char HELP[] =
     "ok commands: ping | state | wake | guide [ms] | press <btn[+btn]> [ms] | hold <btn[+btn]> | "
-    "release [btn[+btn]|all] | stick <l|r> <x> <y> | trigger <l|r> <0-255> | neutral | log [clear] | reboot. "
+    "release [btn[+btn]|all] | stick <l|r> <x> <y> | trigger <l|r> <0-255> | neutral | "
+    "set <fields> | seq <fields> <ms>; <fields> <ms>; ... | seq stop | rumble [since_id] | log [clear] | reboot. "
+    "fields: btn[+btn] none lt=0-255 rt=0-255 ls=x,y rs=x,y. "
     "buttons: a b x y lb rb ls rs start back guide up down left right";
 
 static bool reboot_pending;
 
-void client_disconnected(void) {
+// The client that last changed the inputs: only its disconnection releases what is held,
+// so a second client that only reads (state, rumble) never cancels another one's hold.
+static int input_owner = -1;
+
+void client_disconnected(int id) {
+    if (id != input_owner) return;
+    input_owner = -1;
     pad_release_held();
 }
 
@@ -46,21 +56,100 @@ static void state_reply(char *out, size_t cap) {
     const char *usb = !x->mounted ? "off" : x->suspended ? "suspended" : "on";
     int32_t rssi = 0;
     if (net_up()) cyw43_wifi_get_rssi(&cyw43_state, &rssi);
+    char seq[16] = "idle";
+    int step, count;
+    if (pad_seq_running(&step, &count)) snprintf(seq, sizeof seq, "%d/%d", step + 1, count);
     snprintf(out, cap,
-             "ok version=%s console=%s auth=%s led=0x%02x wifi=%s ip=%s rssi=%d "
-             "buttons=0x%04x lt=%u rt=%u ls=%d,%d rs=%d,%d mounts=%lu auths=%lu wakes=%lu uptime=%lu",
-             PAD_VERSION, usb, x->authenticated ? "yes" : "no", x->led, net_up() ? "up" : "down", net_ip(),
-             (int)rssi, p->buttons, p->lt, p->rt, p->lx, p->ly, p->rx, p->ry,
-             (unsigned long)x->mount_count, (unsigned long)x->auth_count, (unsigned long)x->wake_count,
-             (unsigned long)(to_ms_since_boot(get_absolute_time()) / 1000));
+             "ok version=%s console=%s auth=%s player=%d led=0x%02x wifi=%s ip=%s rssi=%d "
+             "buttons=0x%04x lt=%u rt=%u ls=%d,%d rs=%d,%d rumble=%u,%u rumble_last=%lu seq=%s "
+             "mounts=%lu auths=%lu wakes=%lu uptime=%lu",
+             PAD_VERSION, usb, x->authenticated ? "yes" : "no", xinput_player(), x->led, net_up() ? "up" : "down",
+             net_ip(), (int)rssi, p->buttons, p->lt, p->rt, p->lx, p->ly, p->rx, p->ry, x->rumble_l, x->rumble_r,
+             (unsigned long)x->rumble_count, seq, (unsigned long)x->mount_count, (unsigned long)x->auth_count,
+             (unsigned long)x->wake_count, (unsigned long)(to_ms_since_boot(get_absolute_time()) / 1000));
 }
 
-void command_run(char *line, char *out, size_t cap) {
-    char *argv[5] = {0};
-    int argc = 0;
-    for (char *tok = strtok(line, " \t"); tok && argc < 5; tok = strtok(NULL, " \t")) argv[argc++] = tok;
-    if (!argc) { snprintf(out, cap, "err empty"); return; }
-    const char *cmd = argv[0];
+#define MAX_TOKENS 16
+
+static int split(char *s, char **tok, int max) {
+    int n = 0;
+    char *save;
+    for (char *t = strtok_r(s, " \t", &save); t && n < max; t = strtok_r(NULL, " \t", &save)) tok[n++] = t;
+    return n;
+}
+
+// "a+b 100; wait 50; lt=255 ls=0,32767 300" -> steps; each step ends with its duration in ms.
+static void seq_command(char *rest, char *out, size_t cap) {
+    static pad_state_t steps[PAD_SEQ_MAX];
+    static uint16_t ms[PAD_SEQ_MAX];
+    int n = 0;
+    long total = 0, d;
+    char *save;
+    for (char *part = strtok_r(rest, ";", &save); part; part = strtok_r(NULL, ";", &save)) {
+        char *tok[MAX_TOKENS];
+        int k = split(part, tok, MAX_TOKENS);
+        if (!k) continue;
+        if (n == PAD_SEQ_MAX) { snprintf(out, cap, "err too many steps (max %d)", PAD_SEQ_MAX); return; }
+        if (!parse_long(tok[k - 1], 1, PRESS_MAX_MS, &d)) {
+            snprintf(out, cap, "err step %d: must end with a duration in ms (1-%d)", n + 1, PRESS_MAX_MS);
+            return;
+        }
+        const char *err = pad_parse_state(tok, k - 1, &steps[n]);
+        if (err) { snprintf(out, cap, "err step %d: %s", n + 1, err); return; }
+        ms[n++] = (uint16_t)d;
+        total += d;
+    }
+    if (!n) { snprintf(out, cap, "err usage: seq <fields> <ms>; <fields> <ms>; ..."); return; }
+    if (total > SEQ_TOTAL_MAX_MS) { snprintf(out, cap, "err sequence longer than %d ms", SEQ_TOTAL_MAX_MS); return; }
+    pad_seq_start(steps, ms, n);
+    snprintf(out, cap, "ok seq %d steps %ld ms", n, total);
+}
+
+static void rumble_command(const char *arg, char *out, size_t cap) {
+    long since = 0;
+    if (arg && !parse_long(arg, 0, 0x7FFFFFFF, &since)) { snprintf(out, cap, "err usage: rumble [since_id]"); return; }
+    static rumble_event_t ev[64];
+    bool lost;
+    int k = xinput_rumble_events((uint32_t)since, ev, 64, &lost);
+    const xinput_status_t *x = xinput_status();
+    size_t n = (size_t)snprintf(out, cap, "ok now=%lu last=%lu cur=%u,%u lost=%d n=%d",
+                                (unsigned long)to_ms_since_boot(get_absolute_time()),
+                                (unsigned long)x->rumble_count, x->rumble_l, x->rumble_r, lost, k);
+    for (int i = 0; i < k && n < cap; i++)
+        n += (size_t)snprintf(out + n, cap - n, " %lu:%lu:%u:%u", (unsigned long)ev[i].id,
+                              (unsigned long)ev[i].t_ms, ev[i].left, ev[i].right);
+}
+
+void command_run(int client, char *line, char *out, size_t cap) {
+    char *save;
+    char *cmd = strtok_r(line, " \t", &save);
+    if (!cmd) { snprintf(out, cap, "err empty"); return; }
+    char *rest = strtok_r(NULL, "", &save);  // everything after the command
+    if (!rest) rest = "";
+
+    static const char *const WRITES[] = {"guide", "press", "hold", "release", "stick", "trigger",
+                                         "neutral", "set", "seq"};
+    for (size_t i = 0; i < sizeof WRITES / sizeof WRITES[0]; i++)
+        if (!strcasecmp(cmd, WRITES[i])) input_owner = client;
+
+    if (!strcasecmp(cmd, "seq")) {
+        char *t[2];
+        char copy[16];
+        snprintf(copy, sizeof copy, "%s", rest);
+        if (split(copy, t, 2) == 1 && !strcasecmp(t[0], "stop")) {
+            pad_seq_stop();
+            pad_neutral();
+            snprintf(out, cap, "ok seq stopped");
+            return;
+        }
+        if (!xinput_status()->mounted) { snprintf(out, cap, "err console is off (use wake)"); return; }
+        seq_command(rest, out, cap);
+        return;
+    }
+
+    char *argv[MAX_TOKENS + 1] = {0};
+    argv[0] = cmd;
+    int argc = 1 + split(rest, argv + 1, MAX_TOKENS);
     long a, b;
     uint16_t mask;
 
@@ -111,6 +200,15 @@ void command_run(char *line, char *out, size_t cap) {
         }
         pad_trigger(!strcasecmp(argv[1], "r"), (uint8_t)a);
         snprintf(out, cap, "ok trigger");
+    } else if (!strcasecmp(cmd, "set")) {
+        pad_state_t s;
+        const char *err = pad_parse_state(argv + 1, argc - 1, &s);
+        if (err) { snprintf(out, cap, "err %s", err); return; }
+        if (!xinput_status()->mounted) { snprintf(out, cap, "err console is off (use wake)"); return; }
+        pad_set(&s);
+        snprintf(out, cap, "ok set");
+    } else if (!strcasecmp(cmd, "rumble")) {
+        rumble_command(argc > 1 ? argv[1] : NULL, out, cap);
     } else if (!strcasecmp(cmd, "neutral")) {
         pad_neutral();
         snprintf(out, cap, "ok neutral");

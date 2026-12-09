@@ -7,7 +7,8 @@
 #define LWIP_NETCONN 0
 #define MEM_LIBC_MALLOC 0
 #define MEM_ALIGNMENT 4
-#define MEM_SIZE 8000
+#define MEM_SIZE 16000          // up to 4 TCP clients, `log` replies are ~4 KB
+#define MEMP_NUM_TCP_PCB 6     // 4 clients + closing ones
 #define MEMP_NUM_TCP_SEG 32
 #define MEMP_NUM_ARP_QUEUE 10
 #define PBUF_POOL_SIZE 24
