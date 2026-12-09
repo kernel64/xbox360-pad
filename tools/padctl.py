@@ -11,30 +11,49 @@ The host defaults to $XBOX360_PAD_HOST, then to discovery.
 
 import argparse
 import os
+import select
 import socket
 import sys
+import time
 
 TCP_PORT = 3600
 UDP_PORT = 3601
 
 
-def discover(timeout=1.5):
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    s.settimeout(timeout)
-    s.sendto(b"xbox360-pad?", ("255.255.255.255", UDP_PORT))
-    found = []
+def _local_ipv4():
     try:
-        while True:
-            data, addr = s.recvfrom(128)
-            parts = data.decode(errors="replace").split()
-            if parts and parts[0] == "xbox360-pad":
-                found.append((addr[0], " ".join(parts[2:])))
-    except socket.timeout:
-        pass
+        addrs = {ai[4][0] for ai in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+    except socket.gaierror:
+        addrs = set()
+    return sorted(a for a in addrs if not a.startswith("127.")) or ["0.0.0.0"]
+
+
+def discover(timeout=1.5):
+    # One socket per local address: with several adapters (VPN, VM), a limited
+    # broadcast only leaves through one of them, often not the LAN.
+    socks = []
+    for ip in _local_ipv4():
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            s.bind((ip, 0))
+            s.sendto(b"xbox360-pad?", ("255.255.255.255", UDP_PORT))
+            socks.append(s)
+        except OSError:
+            s.close()
+    found = {}
+    deadline = time.monotonic() + timeout
+    try:
+        while socks and (left := deadline - time.monotonic()) > 0:
+            for s in select.select(socks, [], [], left)[0]:
+                data, addr = s.recvfrom(128)
+                parts = data.decode(errors="replace").split()
+                if parts and parts[0] == "xbox360-pad":
+                    found[addr[0]] = " ".join(parts[2:])
     finally:
-        s.close()
-    return found
+        for s in socks:
+            s.close()
+    return sorted(found.items())
 
 
 class Pad:
@@ -66,6 +85,8 @@ def main():
         found = discover()
         for ip, version in found:
             print(f"{ip}  version {version}")
+        if not found:
+            print("no pad found", file=sys.stderr)
         return 0 if found else 1
 
     host = args.host
