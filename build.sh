@@ -9,7 +9,9 @@ cd "$(dirname "$0")"
 : "${pioasm_DIR:=E:/tools/pico/sdk-tools/pioasm}"
 export PICO_SDK_PATH PICO_TOOLCHAIN_PATH picotool_DIR pioasm_DIR
 
-if [ ! -f build/build.ninja ]; then
+# CMake does not track an OPTIONAL include that was missing at configure time,
+# so reconfigure when wifi.local.cmake appears or changes.
+if [ ! -f build/build.ninja ] || { [ -f wifi.local.cmake ] && [ wifi.local.cmake -nt build/CMakeCache.txt ]; }; then
     cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -Dpioasm_DIR="$pioasm_DIR" -Dpicotool_DIR="$picotool_DIR"
 fi
 cmake --build build
