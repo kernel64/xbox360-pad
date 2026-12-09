@@ -95,6 +95,10 @@ static uint8_t xsm3_status_buf[2];
 #define REPLUG_OFF_US (300 * 1000)
 static volatile uint64_t ident_time_us;   // 0 = no handshake pending
 static uint32_t replugs;                  // since the last successful handshake
+// Armed by a new enumeration (console boot, wake, plug) until the first handshake succeeds:
+// a later identification on the same connection (e.g. a player-slot move by a console
+// plugin) must never trigger a re-plug.
+static volatile bool recovery_armed;
 static uint64_t reconnect_at_us;          // 0 = not disconnected by us
 
 #define XSM3_INIT_RESPONSE_LEN 0x2E
@@ -131,7 +135,7 @@ static bool xsm3_control(uint8_t rhport, uint8_t stage, tusb_control_request_t c
             xsm3_set_identification_data(xsm3_identification);
             xsm3_state = XSM3_IDLE;
             status.authenticated = false;
-            ident_time_us = time_us_64();
+            if (recovery_armed) ident_time_us = time_us_64();
             log_printf("xsm3: identification requested");
             return tud_control_xfer(rhport, req, xsm3_identification, sizeof xsm3_identification);
         }
@@ -166,6 +170,7 @@ static bool xsm3_control(uint8_t rhport, uint8_t stage, tusb_control_request_t c
                 status.auth_count++;
                 ident_time_us = 0;
                 replugs = 0;
+                recovery_armed = false;
                 log_printf("xsm3: authenticated");
             }
             xsm3_state = XSM3_IDLE;
@@ -322,6 +327,7 @@ uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
 }
 
 void tud_mount_cb(void) {
+    recovery_armed = true;
     status.mounted = true;
     status.mount_count++;
     log_printf("usb: mounted by the console");
@@ -402,7 +408,7 @@ static void auth_recovery(void) {
         return;
     }
     uint64_t t = ident_time_us;
-    if (!t || status.authenticated || !tud_mounted() || tud_suspended() || now - t < AUTH_TIMEOUT_US) return;
+    if (!t || !recovery_armed || status.authenticated || !tud_mounted() || tud_suspended() || now - t < AUTH_TIMEOUT_US) return;
     ident_time_us = 0;
     if (replugs >= AUTH_MAX_REPLUGS) {
         log_printf("xsm3: handshake stalled, no re-plug left (state %d)", xsm3_state);
