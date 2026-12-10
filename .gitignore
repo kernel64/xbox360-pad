@@ -2,3 +2,4 @@ build/
 wifi.local.cmake
 *.uf2
 __pycache__/
+resume.md
